@@ -22,23 +22,35 @@ def function(source, name):
 
 def run(src, build):
     gestures = (src / "evdev-mt-touchpad-gestures.c").read_text()
+    tapping = (src / "evdev-mt-touchpad-tap.c").read_text()
+    accel = (src / "filter-touchpad.c").read_text()
     touchpad = (src / "evdev-mt-touchpad.h").read_text()
     coords = (src / "libinput-private.h").read_text()
     (build / "types.h").write_text(
         extract(touchpad, r"^enum tp_gesture_state \{.*?^};")
+        + extract(touchpad, r"^enum tp_tap_state \{.*?^};")
+        + extract(tapping, r"^#define DEFAULT_TAP_MOVE_THRESHOLD[^\n]*")
+        + extract(accel, r"^#define TP_MAGIC_SLOWDOWN[^\n]*")
         + extract(gestures, r"^enum gesture_event \{.*?^};")
         + extract(coords, r"^enum directions \{.*?^};")
         + extract(gestures, r"^#define QUICK_GESTURE_HOLD_TIMEOUT.*?(?=^enum gesture_event)")
     )
     functions = [
         "tp_gesture_get_active_touches",
+        "tp_gesture_is_quick_hold",
+        "tp_gesture_use_hold_timer",
+        "tp_gesture_set_hold_timer",
         "tp_gesture_handle_state_none",
         "tp_gesture_same_directions",
         "tp_gesture_mm_moved",
         "tp_gesture_get_direction",
         "tp_gesture_get_pinch_info",
+        "tp_gesture_init_pinch",
+        "tp_gesture_handle_state_pinch_start",
+        "tp_gesture_handle_state_pinch",
         "tp_gesture_motion_vector",
         "tp_gesture_pair_cosine",
+        "tp_gesture_pair_spread",
         "tp_gesture_trace_pair_direction",
         "tp_gesture_detect_tuned_3fg_swipe",
         "tp_gesture_detect_motion_gestures",
@@ -54,6 +66,11 @@ def run(src, build):
     (build / "gestures.h").write_text(
         function(coords, "xy_get_direction")
         + function(coords, "phys_get_direction")
+        + function(coords, "length_in_mm")
+        + function(coords, "device_float_delta")
+        + function(tapping, "tp_tap_exceeds_motion_threshold")
+        + function(accel, "touchpad_accel_profile_linear")
+        + function(accel, "touchpad_accelerator_restart")
         + "".join(function(gestures, name) for name in functions)
     )
     harness = Path(__file__).with_name("gestures.c")

@@ -2,14 +2,25 @@
 
 Glidepad is an opt-in patch for libinput on Linux. It helps distinguish two-finger scrolling, pinch zoom and three-finger swipes. The repository contains the changes against upstream libinput, synthetic tests and a Nix build.
 
+## Hardware compatibility
+
+Glidepad has been tried on one ELAN multitouch clickpad. The gesture thresholds use millimetres, so their accuracy depends on the resolution reported by the device. Two-finger zoom requires two independently tracked touches. Other models may differ in contact tracking, noise and thumb rejection. Test scrolling, zoom and tapping on your device before keeping the settings. Only devices matching `GLIDEPAD_DEVICE` opt in.
+
 ## Gestures
 
-- Slide two fingers together to scroll. Once scrolling starts, changing the distance between your fingers will not turn it into zoom. Lift and start a new gesture to zoom.
-- Move two fingers apart or together to zoom. Start the movement with both fingers on the pad.
-- Swipe with three fingers to navigate. A third finger joining a hold is counted immediately. If a scroll or pinch is already in progress, a new third contact must last 40 ms. A brief loss of one contact during a swipe is tolerated for 100 ms. The compositor decides what the swipe does.
+- Slide two fingers together to scroll. Once scrolling starts, changing the distance between your fingers will not turn it into zoom. Lift and start a new gesture to zoom. Resting two fingers sends a hold after 20 ms so supporting apps can stop momentum.
+- Move two fingers apart or together to zoom. If one finger moves first, Glidepad gives the other finger time to join when the distance between them changes rapidly. A pinch can also move the page in apps that use the gesture's center motion.
+- With tap-to-click enabled, steady one-finger motion can start moving the pointer at 0.7 mm instead of waiting for more than 1.3 mm. This can cancel a tap if your finger slides while tapping. A single jump or a reversal does not trigger the lower threshold. Double-tap detection and multi-finger taps keep the original threshold.
+- Swipe with three fingers to navigate. A third or fourth finger joining a hold is counted immediately on pads with enough touch slots. If a scroll or pinch is already in progress, a new third contact must last 40 ms. A brief loss of one contact during a swipe is tolerated for 100 ms. The compositor decides what the swipe does.
 - On multitouch clickpads, a physical click defaults to secondary click with two fingers. This frees the bottom button area for gestures. The compositor can override the click method.
 
 The selected pad skips thumb detection to avoid accidentally discarding a late finger. A resting thumb can therefore count as an extra contact. Palm detection stays enabled.
+
+## Pointer feel
+
+With adaptive acceleration, one-finger pointer gain increases smoothly up to 900 mm/s. The curve approximates the shape measured on a MacBook Pro in [LibPad, Figure 1a](https://ixlab.cau.ac.kr/papers/libpad-uist25poster.pdf). It keeps libinput's minimum gain and honors the compositor's speed setting. Small movements cover less distance than with stock libinput. Display scale and touchpad hardware also affect the result.
+
+Set `GLIDEPAD_POINTER=early` in the compositor environment to keep the early start with stock acceleration. This can help if another tool slows the pointer over buttons. Use `GLIDEPAD_POINTER=0` to restore both the stock pointer curve and tap movement threshold while keeping Glidepad gestures. The curve does not affect flat acceleration, two-finger scrolling, pinch motion or swipes.
 
 ## Build and test
 

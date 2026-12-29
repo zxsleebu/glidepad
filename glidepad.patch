@@ -27,25 +27,39 @@
  
  #include "evdev-mt-touchpad.h"
  
-@@ -42,8 +44,13 @@
+@@ -42,8 +44,17 @@
  
  #define HOLD_AND_MOTION_THRESHOLD 0.5 /* mm */
  #define PINCH_DISAMBIGUATION_MOVE_THRESHOLD 1.5 /* mm */
  #define DRAG_3FG_OR_SWIPE_MOVE_THRESHOLD 5 /* mm */
 +/* Tuned touchpads only */
 +#define TUNED_FINGER_ADDED_TIMEOUT usec_from_millis(40)
++#define TUNED_SCROLL_STOP_TIMEOUT usec_from_millis(20)
 +#define TUNED_SCROLL_MOVE_THRESHOLD 0.5 /* mm */
 +#define TUNED_SWIPE_MOVE_THRESHOLD 1.0  /* mm */
 +#define TUNED_PINCH_CORRECTION_COS -0.5 /* touches at least 120 degrees apart */
++#define TUNED_PINCH_SPREAD 3.0 /* mm */
++#define TUNED_PINCH_TRAVEL_RATIO 0.6
++#define TUNED_PINCH_LEAD_LIMIT 7.0 /* mm with the other finger stationary */
  
  enum gesture_event {
  	GESTURE_EVENT_RESET,
  	GESTURE_EVENT_END,
-@@ -92,8 +99,137 @@
- 	CASE_RETURN_STRING(GESTURE_STATE_3FG_DRAG);
- 	CASE_RETURN_STRING(GESTURE_STATE_3FG_DRAG_RELEASED);
+@@ -94,8 +105,146 @@
  	}
  	return NULL;
+ }
+ 
++/* Signed change in separation since both fingers landed, in mm. */
++static double
++tp_gesture_pair_spread(struct tp_dispatch *tp)
++{
++	struct tp_touch *a = tp->gesture.touches[0], *b = tp->gesture.touches[1];
++	struct phys_coords before = tp_phys_delta(tp, device_delta(a->gesture.initial,
++								 b->gesture.initial));
++	struct phys_coords now = tp_phys_delta(tp, device_delta(a->point, b->point));
++
++	return hypot(now.x, now.y) - hypot(before.x, before.y);
 +}
 +
 +/* Compare motion since both fingers landed, including the first 300 ms
@@ -66,10 +80,7 @@
 +
 +	struct phys_coords da = tp_phys_delta(tp, device_delta(a->point, a->gesture.initial));
 +	struct phys_coords db = tp_phys_delta(tp, device_delta(b->point, b->gesture.initial));
-+	struct phys_coords before = tp_phys_delta(tp, device_delta(a->gesture.initial,
-+								 b->gesture.initial));
-+	struct phys_coords now = tp_phys_delta(tp, device_delta(a->point, b->point));
-+	double spread = hypot(now.x, now.y) - hypot(before.x, before.y);
++	double spread = tp_gesture_pair_spread(tp);
 +	if (fabs(spread) > fabs(tr->spread_mm))
 +		tr->spread_mm = spread;
 +
@@ -175,11 +186,26 @@
 +		}
 +		*tr = (struct tp_trace){ .enabled = true };
 +	}
- }
- 
++}
++
  static inline const char *
  gesture_event_to_str(enum gesture_event event)
-@@ -889,8 +1025,10 @@
+ {
+ 	switch (event) {
+@@ -531,8 +680,12 @@
+ 
+ 	if (tp_gesture_use_hold_timer(tp)) {
+ 		timeout = tp_gesture_is_quick_hold(tp) ? QUICK_GESTURE_HOLD_TIMEOUT
+ 						       : DEFAULT_GESTURE_HOLD_TIMEOUT;
++		/* Clients can stop momentum on two-finger contact. This does
++		 * not start a scroll or shorten the tap timeout. */
++		if (tp->glidepad && tp->gesture.finger_count == 2)
++			timeout = TUNED_SCROLL_STOP_TIMEOUT;
+ 
+ 		libinput_timer_set(&tp->gesture.hold_timer, usec_add(time, timeout));
+ 	}
+ }
+@@ -889,8 +1042,10 @@
  	case GESTURE_EVENT_RESET:
  	case GESTURE_EVENT_END:
  	case GESTURE_EVENT_CANCEL:
@@ -190,7 +216,7 @@
  	case GESTURE_EVENT_FINGER_SWITCH_TIMEOUT:
  		break;
  	case GESTURE_EVENT_HOLD_AND_MOTION_START:
-@@ -1360,8 +1498,105 @@
+@@ -1360,8 +1515,105 @@
  
  	tp_gesture_handle_event(tp, GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT, now);
  }
@@ -296,7 +322,7 @@
  tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
  {
  	struct tp_touch *first = tp->gesture.touches[0],
-@@ -1372,8 +1607,12 @@
+@@ -1372,8 +1624,12 @@
  	double first_mm, second_mm; /* movement since gesture start in mm */
  	double min_move = 1.5; /* min movement threshold in mm - count this touch */
  	double max_move = 4.0; /* max movement threshold in mm - ignore other touch */
@@ -309,7 +335,7 @@
  	first_moved = tp_gesture_mm_moved(tp, first);
  	first_mm = hypot(first_moved.x, first_moved.y);
  
-@@ -1410,8 +1649,14 @@
+@@ -1410,8 +1666,14 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_SWIPE_START, time);
  		return;
  	}
@@ -324,17 +350,45 @@
  	max_move += 2.0 * (tp->gesture.finger_count - 2);
  	min_move += 0.5 * (tp->gesture.finger_count - 2);
  
-@@ -1425,11 +1670,19 @@
+@@ -1425,11 +1687,47 @@
  	/* If both touches moved less than a mm, we cannot decide yet */
  	if (first_mm < 1 && second_mm < 1)
  		return;
  
++	/* A pinch can translate as well as scale. Check the actual change in
++	 * separation before either scroll shortcut commits the first frame.
++	 * Leave parallel motion alone, even at very different speeds. */
++	double cosine = tuned_2fg ? tp_gesture_pair_cosine(tp) : 0.0;
++	double trailing_mm = fmin(first_mm, second_mm);
++	if (tuned_2fg && tp->num_slots >= 2 &&
++	    (cosine < 0.5 || trailing_mm < TUNED_SCROLL_MOVE_THRESHOLD)) {
++		double spread = fabs(tp_gesture_pair_spread(tp));
++		if (spread >= TUNED_PINCH_TRAVEL_RATIO * (first_mm + second_mm)) {
++			/* Allow either finger to lead. If its partner stays
++			 * still, settle on one-finger scroll in either order. */
++			if (trailing_mm < TUNED_SCROLL_MOVE_THRESHOLD) {
++				if (fmax(first_mm, second_mm) >= TUNED_PINCH_LEAD_LIMIT)
++					tp_gesture_handle_event(tp,
++								GESTURE_EVENT_SCROLL_START,
++								time);
++				return;
++			}
++			if (spread >= TUNED_PINCH_SPREAD) {
++				tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++				return;
++			}
++
++			if (trailing_mm < min_move || cosine >= 0.0)
++				return;
++		}
++	}
++
 +	/* A slow pinch with neighboring fingers would hit the timeout below and
 +	 * become a scroll. On tuned touchpads only take that shortcut once both
 +	 * touches move the same way. */
 +	bool undecided = tuned_2fg && (first_mm < TUNED_SCROLL_MOVE_THRESHOLD ||
 +				       second_mm < TUNED_SCROLL_MOVE_THRESHOLD ||
-+				       tp_gesture_pair_cosine(tp) <= 0.0);
++				       cosine <= 0.0);
 +
  	/* If both touches are within 7mm vertically and 40mm horizontally
  	 * past the timeout, assume scroll/swipe */
@@ -345,7 +399,7 @@
  		     usec_add(tp->gesture.initial_time,
  			      DEFAULT_GESTURE_SWIPE_TIMEOUT)) > 0) {
  		if (tp->gesture.finger_count == 2)
-@@ -1496,9 +1749,9 @@
+@@ -1496,9 +1794,9 @@
  
  		/* If more than 2 fingers are involved, and the thumb moves
  		 * while the fingers stay still, assume a pinch if eligible.
@@ -356,7 +410,7 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
  			return;
  		}
-@@ -1519,10 +1772,29 @@
+@@ -1519,10 +1817,27 @@
  
  	/* If we can't accurately detect pinches, or if the touches are moving
  	 * the same way, this is a scroll or swipe.
@@ -365,10 +419,8 @@
 -	    tp_gesture_same_directions(dir1, dir2)) {
 +	bool aligned = tp_gesture_same_directions(dir1, dir2);
 +
-+	/* On tuned touchpads a two-finger pinch needs movement in opposing
-+	 * directions, fingers that merely fan out are scrolling. */
++	/* Without dominant separation, keep modest fanning as scroll. */
 +	if (tuned_2fg) {
-+		double cosine = tp_gesture_pair_cosine(tp);
 +		/* Small motions occupy broad direction sectors. A shared
 +		 * sector alone must not hide a deliberate pinch. */
 +		if (cosine >= 0.0)
@@ -388,7 +440,7 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
  			return;
  		}
-@@ -1570,8 +1842,41 @@
+@@ -1570,8 +1885,41 @@
  
  	return true;
  }
@@ -430,7 +482,7 @@
  tp_gesture_handle_state_none(struct tp_dispatch *tp, usec_t time)
  {
  	struct tp_touch *first, *second;
-@@ -1579,8 +1884,9 @@
+@@ -1579,8 +1927,9 @@
  	unsigned int ntouches;
  	unsigned int i;
  
@@ -440,7 +492,7 @@
  	first = touches[0];
  	second = touches[1];
  
-@@ -1630,8 +1936,14 @@
+@@ -1630,8 +1979,14 @@
  		if (first == second)
  			return;
  	}
@@ -455,7 +507,7 @@
  	first->gesture.initial = first->point;
  	second->gesture.initial = second->point;
  	tp->gesture.touches[0] = first;
-@@ -1678,15 +1990,9 @@
+@@ -1678,15 +2033,9 @@
  
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
@@ -472,7 +524,7 @@
  		return;
  	}
  
-@@ -1699,8 +2005,18 @@
+@@ -1699,8 +2048,18 @@
  		return;
  
  	tp_gesture_init_scroll(tp);
@@ -491,7 +543,7 @@
  
  static void
  tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
-@@ -1710,15 +2026,9 @@
+@@ -1710,15 +2069,9 @@
  
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
@@ -508,7 +560,31 @@
  		return;
  	}
  
-@@ -2060,9 +2370,20 @@
+@@ -1813,8 +2166,23 @@
+ 			     &zero,
+ 			     &zero,
+ 			     1.0,
+ 			     0.0);
++
++	/* BEGIN is neutral. Forward this frame's actual scale and motion
++	 * before advancing the baseline, even for a very short pinch. */
++	if (tp->glidepad && tp->gesture.finger_count == 2) {
++		struct normalized_coords unaccel =
++			tp_filter_motion_unaccelerated(tp, &fdelta, time);
++		gesture_notify_pinch(&tp->device->base,
++				     time,
++				     LIBINPUT_EVENT_GESTURE_PINCH_UPDATE,
++				     tp->gesture.finger_count,
++				     &delta,
++				     &unaccel,
++				     scale,
++				     angle_delta);
++	}
+ 
+ 	tp->gesture.prev_scale = scale;
+ 	tp->gesture.state = GESTURE_STATE_PINCH;
+ }
+@@ -2060,9 +2428,20 @@
  		tp->gesture.finger_count_pending = 0;
  	}
  
@@ -530,7 +606,7 @@
  
  	/* When pinching, the thumb tends to move slower than the finger,
  	 * so we may suppress it too early. Give it some time to move.
-@@ -2173,9 +2494,19 @@
+@@ -2173,9 +2552,19 @@
  
  	if (!tp->gesture.finger_count_pending)
  		return;
@@ -551,7 +627,7 @@
  	tp->gesture.finger_count_pending = 0;
  }
  
-@@ -2205,27 +2536,91 @@
+@@ -2205,27 +2594,92 @@
  
  	abort();
  }
@@ -623,7 +699,8 @@
  			tp->gesture.finger_count = 0;
  			tp->gesture.finger_count_pending = 0;
 -			/* Immediately switch to new mode to avoid initial latency */
-+		} else if (tp->glidepad && active_touches <= 3 &&
++		} else if (tp->glidepad && active_touches <= 4 &&
++			   active_touches <= tp->num_slots &&
 +			   active_touches > tp->gesture.finger_count &&
 +			   (tp->gesture.state == GESTURE_STATE_HOLD ||
 +			    tp->gesture.state == GESTURE_STATE_HOLD_AND_MOTION)) {
@@ -644,7 +721,7 @@
  			tp->gesture.finger_count_pending = 0;
  			/* If in UNKNOWN or POINTER_MOTION state, go back to
  			 * NONE to re-evaluate leftmost and rightmost touches
-@@ -2236,14 +2631,24 @@
+@@ -2236,14 +2690,24 @@
  			}
  			/* Else debounce finger changes */
  		} else if (active_touches != tp->gesture.finger_count_pending) {
@@ -672,6 +749,38 @@
  }
  
  static bool
+--- a/src/evdev-mt-touchpad-tap.c
++++ b/src/evdev-mt-touchpad-tap.c
+@@ -1196,9 +1196,28 @@
+ 	 */
+ 	if (tp->semi_mt && tp->nfingers_down != tp->old_nfingers_down)
+ 		return false;
+ 
+-	return length_in_mm(mm) > DEFAULT_TAP_MOVE_THRESHOLD;
++	double distance = length_in_mm(mm);
++	if (distance > DEFAULT_TAP_MOVE_THRESHOLD)
++		return true;
++
++	/* Release pointer motion early only for a single, steadily moving
++	 * finger. Preserve the normal tolerance for tap-drag and multi-taps. */
++	if (!tp->glidepad_early_motion || tp->tap.state != TAP_STATE_TOUCH ||
++	    tp->nfingers_down != 1 || tp->old_nfingers_down != 1 ||
++	    distance < 0.7)
++		return false;
++
++	/* The last step must continue the earlier displacement. A single
++	 * jump, a reset motion history or a reversal is not enough. */
++	struct device_coords delta = tp_get_delta(t);
++	struct phys_coords step = evdev_device_unit_delta_to_mm(tp->device, &delta);
++	struct phys_coords prior = { mm.x - step.x, mm.y - step.y };
++	double prior_mm = length_in_mm(prior);
++	double dot = prior.x * step.x + prior.y * step.y;
++	double step_mm = length_in_mm(step);
++	return prior_mm >= 0.35 && step_mm >= 0.05 && dot > 0.8 * prior_mm * step_mm;
+ }
+ 
+ static bool
+ tp_tap_enabled(struct tp_dispatch *tp)
 --- a/src/evdev-mt-touchpad-thumb.c
 +++ b/src/evdev-mt-touchpad-thumb.c
 @@ -381,9 +381,10 @@
@@ -732,7 +841,7 @@
  
  	tp_clickpad_middlebutton_apply_config(tp->device);
  	tp_apply_rotation(tp->device);
-@@ -3743,8 +3751,20 @@
+@@ -3743,8 +3751,24 @@
  tp_init(struct tp_dispatch *tp, struct evdev_device *device)
  {
  	bool use_touch_size = false;
@@ -740,12 +849,16 @@
 +	const char *selector = getenv("GLIDEPAD_DEVICE");
 +	const char *trace = getenv("GLIDEPAD_TRACE");
 +	const char *tuning = getenv("GLIDEPAD_TUNING");
++	const char *pointer = getenv("GLIDEPAD_POINTER");
 +	char id[10];
 +	snprintf(id, sizeof(id), "%04x:%04x",
 +		 (unsigned int)evdev_device_get_id_vendor(device),
 +		 (unsigned int)evdev_device_get_id_product(device));
 +	bool selected = selector && streq(selector, id);
 +	tp->glidepad = selected && (!tuning || streq(tuning, "1"));
++	tp->glidepad_pointer = tp->glidepad && (!pointer || streq(pointer, "1"));
++	tp->glidepad_early_motion = tp->glidepad_pointer ||
++				    (tp->glidepad && pointer && streq(pointer, "early"));
 +	tp->trace.enabled = selected && trace && streq(trace, "1");
 +	if (tp->trace.enabled)
 +		fprintf(stderr, "pad-trace enabled glidepad tuning=%d\n", tp->glidepad);
@@ -789,19 +902,21 @@
  
  	struct {
  		bool is_clickpad; /* true for clickpads */
-@@ -559,8 +575,11 @@
+@@ -559,8 +575,13 @@
  		bool must_rotate; /* true if we should rotate when applicable */
  		struct evdev_device *tablet_device;
  		bool tablet_left_handed_state;
  	} left_handed;
 +
 +	bool glidepad;
++	bool glidepad_pointer;
++	bool glidepad_early_motion;
 +	struct tp_trace trace;
  };
  
  static inline struct tp_dispatch *
  tp_dispatch(struct evdev_dispatch *dispatch)
-@@ -739,8 +758,11 @@
+@@ -739,8 +760,11 @@
  void
  tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time);
  
@@ -813,3 +928,52 @@
  
  void
  tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time);
+--- a/src/filter-touchpad.c
++++ b/src/filter-touchpad.c
+@@ -32,8 +32,9 @@
+ 
+ #include "filter-private.h"
+ #include "filter.h"
+ #include "libinput-util.h"
++#include "evdev-mt-touchpad.h"
+ 
+ /* Once normalized, touchpads see the same acceleration as mice. that is
+  * technically correct but subjectively wrong, we expect a touchpad to be a
+  * lot slower than a mouse. Apply a magic factor to slow down all movements
+@@ -186,10 +187,14 @@
+ static void
+ touchpad_accelerator_restart(struct motion_filter *filter, void *data, usec_t time)
+ {
+ 	struct touchpad_accelerator *accel = (struct touchpad_accelerator *)filter;
++	const struct tp_dispatch *tp = data;
+ 
+ 	trackers_reset(&accel->trackers, time);
++	/* Do not blend a previous swipe's speed into a new pointer stroke. */
++	if (tp && tp->glidepad_pointer && tp->nfingers_down == 1)
++		accel->last_velocity = 0.0;
+ }
+ 
+ static void
+ touchpad_accelerator_destroy(struct motion_filter *filter)
+@@ -213,8 +218,21 @@
+ 	double factor; /* unitless */
+ 
+ 	/* Convert to mm/s because that's something one can understand */
+ 	speed_in = v_us2s(speed_in) * 25.4 / accel_filter->dpi;
++
++	/* Approximate the shape of the MacBook curve measured in LibPad
++	 * (UIST 2025, fig. 1a). Keep libinput's low-speed floor and speed
++	 * control. The slope reaches zero at 900 mm/s. Only pointer motion
++	 * should use this curve, never the center motion of a pinch or swipe.
++	 * The standalone acceleration tools pass NULL instead of a touchpad. */
++	(void)time;
++	const struct tp_dispatch *tp = data;
++	if (tp && tp->glidepad_pointer && tp->gesture.finger_count == 1) {
++		double x = fmin(speed_in / 900.0, 1.0);
++		factor = 0.3 + 2.4 * x * (2.0 - x);
++		return factor * accel_filter->speed_factor * TP_MAGIC_SLOWDOWN;
++	}
+ 
+ 	/*
+ 	   Our acceleration function calculates a factor to accelerate input
+ 	   deltas with. The function is a double incline with a plateau,
