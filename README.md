@@ -15,9 +15,26 @@ The selected pad skips thumb detection to avoid accidentally discarding a late f
 
 The flake pins nixpkgs and targets libinput 1.31.3. Run `nix build -L` for the library or `nix build -L .#tools` for its command-line tools. The build runs gesture tests on the patched C functions using synthetic touch data. No physical device or elevated permissions are needed for the tests.
 
-GitHub Actions builds the library for x86-64 Linux and uploads a compressed Nix store export and its store path. The export contains the library output only. Runtime dependencies are separate.
+Each successful push to main publishes an x86-64 Linux shared library and SHA256SUMS on [GitHub Releases](https://github.com/zxsleebu/glidepad/releases). Pull requests run the build and tests without publishing.
 
-## Enable on NixOS
+## Prebuilt NixOS package
+
+Use `pkgs.callPackage ./release.nix {}` from this checkout with a pinned release tag, libinput version and SHA-256 from SHA256SUMS. For example, with those fields stored in a JSON file:
+
+```nix
+let
+  glidepad = (pkgs.callPackage ./release.nix {}) (builtins.fromJSON (builtins.readFile ./glidepad.json));
+in {
+  system.replaceDependencies.replacements = [
+    { oldDependency = pkgs.libinput.out; newDependency = glidepad; }
+  ];
+  systemd.user.services.niri.environment.GLIDEPAD_DEVICE = "1234:abcd";
+}
+```
+
+The JSON fields are `tag` (including v), `version` (the libinput version in the asset name) and `sha256` (64 hexadecimal digits). The package verifies the download, restores the Nix prefix and uses the matching system library paths and device data. The raw asset requires this installation step.
+
+## Build from source on NixOS
 
 Add Glidepad to your flake inputs and pass `inputs` to your NixOS module.
 

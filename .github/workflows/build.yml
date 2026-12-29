@@ -21,13 +21,53 @@ jobs:
         run: |
           set -euo pipefail
           out=$(nix build --no-write-lock-file --no-link --print-out-paths -L .#default)
+          version=$(nix eval --raw .#default.version)
+          asset=glidepad-libinput-$version-x86_64-linux.so
+          test "$(basename "$out" | cut -c34-)" = "libinput-$version"
           test -f "$out/lib/libinput.so.10"
-          printf '%s\n' "$out" > store-path.txt
-          nix-store --export "$out" | zstd -T2 -o glidepad.nar.zst
+          # Reserve the same number of bytes for the installed Nix prefix.
+          prefix="/nix/store/00000000000000000000000000000000-libinput-$version"
+          LC_ALL=C sed "s|$out|$prefix|g" "$out/lib/libinput.so.10" > "$asset"
+          grep -aFq "$prefix/share/libinput" "$asset"
+          LC_ALL=C sed "s|$prefix|$out|g" "$asset" | cmp - "$out/lib/libinput.so.10"
+          sha256sum "$asset" > SHA256SUMS
+          export VERSION="$version" SHA256="$(cut -d' ' -f1 SHA256SUMS)"
+          nix store prefetch-file --expected-hash "$SHA256" --name "$asset" "file://$PWD/$asset"
+          installed=$(nix build --no-link --print-out-paths --impure --expr '
+            let pkgs = (builtins.getFlake (toString ./.)).inputs.nixpkgs.legacyPackages.x86_64-linux;
+            in (pkgs.callPackage ./release.nix {}) {
+              tag = "test";
+              version = builtins.getEnv "VERSION";
+              sha256 = builtins.getEnv "SHA256";
+            }')
+          test -e "$installed/lib/libinput.so.10"
+          diff <(nix-store -q --references "$out" | grep -vxF "$out" | sort) \
+               <(nix-store -q --references "$installed" | grep -vxF "$installed" | sort)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: glidepad-x86_64-linux
           path: |
-            store-path.txt
-            glidepad.nar.zst
+            glidepad-libinput-*-x86_64-linux.so
+            SHA256SUMS
           if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Publish the tested binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name glidepad-x86_64-linux
+          sha256sum -c SHA256SUMS
+          tag="v0.1.$GITHUB_RUN_NUMBER"
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Glidepad $tag" \
+            --notes "NixOS x86_64 shared library for the matching libinput version. See the README for installation. Built from $GITHUB_SHA." \
+            glidepad-libinput-*-x86_64-linux.so SHA256SUMS
