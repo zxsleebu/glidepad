@@ -1,0 +1,33 @@
+name: Build Glidepad
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Test and build the patched library
+        run: |
+          set -euo pipefail
+          out=$(nix build --no-write-lock-file --no-link --print-out-paths -L .#default)
+          test -f "$out/lib/libinput.so.10"
+          printf '%s\n' "$out" > store-path.txt
+          nix-store --export "$out" | zstd -T2 -o glidepad.nar.zst
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: glidepad-x86_64-linux
+          path: |
+            store-path.txt
+            glidepad.nar.zst
+          if-no-files-found: error
