@@ -1,0 +1,581 @@
+--- a/src/evdev-mt-touchpad-gestures.c
++++ b/src/evdev-mt-touchpad-gestures.c
+@@ -355,16 +355,59 @@
+ 	raw = tp_get_raw_pointer_motion(tp);
+ 	return !device_float_is_zero(raw);
+ }
+ 
++/* Only damp the accelerated cursor. Keep the unaccelerated events,
++ * velocity tracker, taps and gestures intact. Feed withheld travel back
++ * on the next move, or on one confirmed repeat in cadence mode. */
++static struct normalized_coords
++glidepad_noise_motion(struct tp_dispatch *tp, struct normalized_coords d, usec_t time)
++{
++	struct glidepad_noise *n = &tp->noise;
++	if (!n->touch || n->time != usec_as_uint64_t(time) ||
++	    tp->nfingers_down != 1 || tp->gesture.finger_count != 1 ||
++	    n->touch->history.count <= 1 || normalized_is_zero(d)) {
++		n->carry = n->previous = (struct normalized_coords){ 0 };
++		n->repeated = n->release = false;
++		return d;
++	}
++
++	double x = d.x + n->carry.x, y = d.y + n->carry.y;
++	double distance = hypot(x, y);
++	double keep = distance > 0 ? fmin(0.45, 0.8 / distance) : 0;
++	if (n->cadence) {
++		/* Predict only the split, never add distance. Require two
++		 * aligned steps of comparable size. On a repeated cadence
++		 * budget half of the smaller step, capped at 4 units. */
++		double a = hypot(n->previous.x, n->previous.y);
++		double b = hypot(d.x, d.y);
++		double dot = n->previous.x * d.x + n->previous.y * d.y;
++		n->release = a >= 0.5 && b >= 0.5 && dot >= 0.9 * a * b &&
++			     fmax(a, b) <= 2.5 * fmin(a, b) && distance > 0;
++		if (n->release && n->repeated)
++			keep = fmin(0.5, fmin(4.0, 0.5 * fmin(a, b)) / distance);
++		n->previous = d;
++		n->repeated = false;
++	}
++	n->carry = (struct normalized_coords){ x * keep, y * keep };
++	struct normalized_coords out = { x - n->carry.x, y - n->carry.y };
++	if (!n->seen_effect && (out.x != d.x || out.y != d.y)) {
++		n->seen_effect = true;
++		fprintf(stderr, "Glidepad ELAN power noise changed pointer delta\n");
++	}
++	return out;
++}
++
+ static void
+ tp_gesture_post_pointer_motion(struct tp_dispatch *tp, usec_t time)
+ {
+ 	struct device_float_coords raw;
+ 	struct normalized_coords delta;
+ 
+ 	raw = tp_get_raw_pointer_motion(tp);
+ 	delta = tp_filter_motion(tp, &raw, time);
++	if (tp->noise.enabled)
++		delta = glidepad_noise_motion(tp, delta, time);
+ 
+ 	if (!normalized_is_zero(delta) || !device_float_is_zero(raw)) {
+ 		struct device_float_coords unaccel;
+ 
+--- a/src/evdev-mt-touchpad.c
++++ b/src/evdev-mt-touchpad.c
+@@ -23,8 +23,14 @@
+ 
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/hidraw.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <math.h>
+@@ -329,8 +335,10 @@
+ {
+ 	if (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE ||
+ 	    t->state == TOUCH_HOVERING)
+ 		return;
++
++	t->jumps.check_return = false;
+ 
+ 	/* Bug #161: touch ends in the same event frame where it restarts
+ 	   again. That's a kernel bug, so let's complain. */
+ 	if (t->state == TOUCH_MAYBE_END) {
+@@ -1628,8 +1636,230 @@
+ 			t->point = tp_motion_history_offset(t, 0)->point;
+ 	}
+ }
+ 
++/* Raw companion report for the ELAN1200 only. No feature writes, grabbing,
++ * input injection, worker thread or waiting for missing reports. */
++static bool
++glidepad_elan_descriptor(int fd)
++{
++	const unsigned char tail[] = { 0x09, 0xc5, 0x75, 0x08, 0x95, 0x04, 0x81, 0x03 };
++	struct hidraw_report_descriptor desc = { 0 };
++	int size = 0;
++
++	/* HIDIOCGRDESC takes an input length and only fills the payload.
++	 * Asking for HID_MAX_DESCRIPTOR_SIZE itself fails with EINVAL. */
++	if (ioctl(fd, HIDIOCGRDESCSIZE, &size) < 0 || size != 356)
++		return false;
++	desc.size = size;
++	return ioctl(fd, HIDIOCGRDESC, &desc) == 0 &&
++	       memmem(desc.value, desc.size, tail, sizeof(tail)) != NULL;
++}
++
++static int
++glidepad_elan_open(struct evdev_device *device, const char *path)
++{
++	const char prefix[] = "/dev/hidraw";
++	struct hidraw_devinfo info;
++	struct stat st;
++
++	if (strncmp(path, prefix, sizeof(prefix) - 1) != 0 ||
++	    !path[sizeof(prefix) - 1] ||
++	    strspn(path + sizeof(prefix) - 1, "0123456789") != strlen(path + sizeof(prefix) - 1))
++		return -1;
++	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++	if (fd < 0) {
++		fprintf(stderr, "Glidepad ELAN open failed (errno %d)\n", errno);
++		return -1;
++	}
++
++	const char *stage = "device identity";
++	if (fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) ||
++	    ioctl(fd, HIDIOCGRAWINFO, &info) < 0 || info.bustype != BUS_I2C ||
++	    info.vendor != 0x04f3 || info.product != 0x309f)
++		goto fail;
++	stage = "report descriptor";
++	if (!glidepad_elan_descriptor(fd))
++		goto fail;
++	stage = "HID parent";
++
++	/* Two identical touchpads must not exchange contact data. */
++	struct udev_device *input = device->udev_device;
++	struct udev_device *raw =
++		udev_device_new_from_devnum(udev_device_get_udev(input), 'c', st.st_rdev);
++	if (!raw)
++		goto fail;
++	struct udev_device *a = udev_device_get_parent_with_subsystem_devtype(input, "hid", NULL);
++	struct udev_device *b = udev_device_get_parent_with_subsystem_devtype(raw, "hid", NULL);
++	bool match = a && b && streq(udev_device_get_syspath(a), udev_device_get_syspath(b));
++	udev_device_unref(raw);
++	if (match)
++		return fd;
++fail:
++	fprintf(stderr, "Glidepad ELAN check failed (%s)\n", stage);
++	close(fd);
++	return -1;
++}
++
++static void
++glidepad_elan_close(struct tp_dispatch *tp)
++{
++	if (tp->elan.fd >= 0)
++		close(tp->elan.fd);
++	tp->elan.fd = -1;
++	tp->elan.attempted = false;
++	tp->noise = (struct glidepad_noise){
++		.enabled = tp->noise.enabled,
++		.cadence = tp->noise.cadence,
++	};
++	tp->elan.sample = (struct glidepad_elan_report){ 0 };
++}
++
++static struct glidepad_elan_report
++glidepad_elan_decode(const unsigned char *data, size_t size)
++{
++	if (size != 14 || data[0] != 4 || (data[1] & 3) != 3 ||
++	    data[8] != 1 || (data[9] & 1))
++		return (struct glidepad_elan_report){ 0 };
++
++	return (struct glidepad_elan_report){
++		.id = data[1] >> 4,
++		.x = data[2] | data[3] << 8,
++		.y = data[4] | data[5] << 8,
++		.scan = data[6] | data[7] << 8,
++		.valid = true,
++		/* Match the noise signature without using contact dimensions. */
++		.power_noise = (data[9] & 0x40) && data[10] == 50,
++	};
++}
++
++static void
++glidepad_elan_read(struct tp_dispatch *tp)
++{
++	tp->elan.sample = (struct glidepad_elan_report){ 0 };
++	if (!tp->elan.attempted) {
++		tp->elan.attempted = true;
++		tp->elan.fd = glidepad_elan_open(tp->device, tp->elan.path);
++		fprintf(stderr, "Glidepad ELAN noise monitor %s\n",
++			tp->elan.fd >= 0 ? "opened" : "unavailable, using motion only");
++	}
++	if (tp->elan.fd < 0)
++		return;
++
++	/* Discard backlog. Only the newest report may match this evdev
++	 * frame. Cap the work even if reports keep arriving. */
++	for (int i = 0; i < 64; i++) {
++		unsigned char data[64];
++		ssize_t n = read(tp->elan.fd, data, sizeof(data));
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n < 0 && errno == EAGAIN)
++			return;
++		if (n <= 0) {
++			fprintf(stderr, "Glidepad ELAN read stopped (errno %d)\n",
++				n < 0 ? errno : 0);
++			glidepad_elan_close(tp);
++			tp->elan.attempted = true;
++			return;
++		}
++		tp->elan.sample = glidepad_elan_decode(data, n);
++	}
++	tp->elan.sample = (struct glidepad_elan_report){ 0 };
++}
++
++/* Match before libinput hysteresis shifts the coordinates. Never reuse
++ * a flag across missing reports, a different touch or a gesture. */
++static void
++glidepad_noise_frame(struct tp_dispatch *tp, usec_t time)
++{
++	struct glidepad_noise *n = &tp->noise;
++	struct tp_touch *prior = n->touch, *t;
++	struct glidepad_elan_report s = tp->elan.sample;
++	n->touch = NULL;
++	if (tp->nfingers_down != 1 || tp->suspend_reason || !s.valid)
++		return;
++
++	tp_for_each_touch(tp, t) {
++		if (!t->dirty || (t->state != TOUCH_BEGIN && t->state != TOUCH_UPDATE) ||
++		    t->point.x != s.x || t->point.y != s.y)
++			continue;
++		if (!s.power_noise) {
++			if (!n->seen_clean) {
++				fprintf(stderr, "Glidepad ELAN clean report matched\n");
++				n->seen_clean = true;
++			}
++			return;
++		}
++		if (!n->seen_noise) {
++			fprintf(stderr, "Glidepad ELAN power noise matched\n");
++			n->seen_noise = true;
++		}
++		uint64_t now = usec_as_uint64_t(time);
++		uint16_t ticks = s.scan - n->scan;
++		bool adjacent = ticks >= 50 && ticks <= 100;
++		if (n->cadence && n->repeated)
++			adjacent = ticks > 0 && ticks <= 160;
++		if (prior != t || t->state == TOUCH_BEGIN || !t->history.count ||
++		    n->id != s.id || !adjacent || now <= n->time ||
++		    now - n->time > (n->cadence && n->repeated ? 22000 : 16000)) {
++			n->previous = (struct normalized_coords){ 0 };
++			n->repeated = false;
++			n->carry = (struct normalized_coords){ 0 };
++			if (!tp->glidepad_jump_return)
++				t->jumps.check_return = false;
++		}
++		n->release = false;
++		n->x = s.x;
++		n->y = s.y;
++		n->id = s.id;
++		n->scan = s.scan;
++		n->time = now;
++		n->touch = t;
++		return;
++	}
++}
++
++/* A discarded jump still becomes the next history origin. A return
++ * from it can pass the relative speed check and move the pointer in
++ * the opposite direction. Only inspect the very next single-touch frame. */
++static bool
++glidepad_jump_return(const struct tp_dispatch *tp,
++		     struct tp_touch *t,
++		     usec_t time,
++		     bool jumped)
++{
++	bool pending = t->jumps.check_return;
++	t->jumps.check_return = false;
++	if (tp->nfingers_down != 1 || tp->old_nfingers_down != 1 ||
++	    t->state != TOUCH_UPDATE || !t->history.count)
++		return false;
++
++	const struct tp_history_point *last = tp_motion_history_offset(t, 0);
++	uint64_t now = usec_as_uint64_t(time), prev = usec_as_uint64_t(last->time);
++	if (now <= prev || now - prev > 16000)
++		return false;
++
++	if (pending && t->history.count == 1) {
++		struct device_float_coords d = device_delta(t->point, t->jumps.before_jump);
++		struct phys_coords net = tp_phys_delta(tp, d);
++		if (hypot(net.x, net.y) <= 0.75) {
++			/* Keep the spike out of the next relative speed comparison. */
++			t->jumps.last_delta_mm = 0;
++			return !jumped;
++		}
++	}
++
++	if (jumped) {
++		struct device_float_coords d = device_delta(t->point, last->point);
++		struct phys_coords mm = tp_phys_delta(tp, d);
++		if (hypot(mm.x, mm.y) >= 2.0) {
++			t->jumps.before_jump = last->point;
++			t->jumps.check_return = true;
++		}
++	}
++	return false;
++}
++
+ static void
+ tp_process_state(struct tp_dispatch *tp, usec_t time)
+ {
+ 	struct tp_touch *t;
+@@ -1638,8 +1868,13 @@
+ 	bool have_new_touch = false;
+ 	unsigned int speed_exceeded_count = 0;
+ 
+ 	tp_position_fake_touches(tp);
++	if (tp->elan.path && !tp->suspend_reason && (tp->nfingers_down || tp->elan.fd >= 0))
++		glidepad_elan_read(tp);
++
++	if (tp->noise.enabled)
++		glidepad_noise_frame(tp, time);
+ 
+ 	want_motion_reset = tp_need_motion_history_reset(tp);
+ 	if (tp->glidepad_mac_contact && tp->nfingers_down != 1)
+ 		tp->contact = (struct glidepad_contact){ 0 };
+@@ -1671,9 +1906,18 @@
+ 			tp_motion_history_push(t, time);
+ 			continue;
+ 		}
+ 
+-		if (tp_detect_jumps(tp, t, time)) {
++		bool jumped = tp_detect_jumps(tp, t, time);
++		if ((tp->glidepad_jump_return || tp->noise.touch == t) &&
++		    glidepad_jump_return(tp, t, time, jumped)) {
++			tp_motion_history_reset(t);
++			if (!tp->glidepad_return_reported) {
++				tp->glidepad_return_reported = true;
++				fprintf(stderr, "Glidepad ELAN jump return suppressed\n");
++			}
++		}
++		if (jumped) {
+ 			if (tp->trace.enabled)
+ 				tp->trace.jumps++;
+ 			if (!tp->semi_mt)
+ 				evdev_log_bug_kernel_ratelimit(
+@@ -1899,8 +2143,51 @@
+ 		break;
+ 	}
+ }
+ 
++/* A duplicate can mean either a stationary finger or a suppressed
++ * update. Spend a previously withheld step only once. Never generate
++ * another movement from elapsed time alone. */
++static struct normalized_coords
++glidepad_noise_repeat(struct tp_dispatch *tp, usec_t time)
++{
++	struct glidepad_noise *n = &tp->noise;
++	struct glidepad_elan_report s = tp->elan.sample;
++	struct normalized_coords zero = { 0 };
++	uint64_t age = usec_as_uint64_t(time) - n->time;
++	uint16_t ticks = s.scan - n->scan;
++
++	if (!n->cadence || !n->touch || n->repeated || !s.valid || !s.power_noise ||
++	    s.id != n->id || s.x != n->x || s.y != n->y ||
++	    !ticks || ticks > 150 || age < 3000 || age > 11500 ||
++	    tp->nfingers_down != 1 || tp->gesture.finger_count != 1 ||
++	    tp->gesture.finger_count_pending ||
++	    tp->gesture.state != GESTURE_STATE_POINTER_MOTION ||
++	    tp->suspend_reason || tp->device->is_suspended ||
++	    tp->palm.trackpoint_active || tp->dwt.keyboard_active ||
++	    tp->buttons.state || tp_tap_dragging(tp) || tp_tap_dragging_or_double_tapping(tp) ||
++	    !tp_touch_active_for_gesture(tp, n->touch)) {
++		n->touch = NULL;
++		n->carry = n->previous = zero;
++		n->release = n->repeated = false;
++		return zero;
++	}
++
++	n->repeated = true;
++	n->scan = s.scan;
++	if (!n->seen_repeat) {
++		n->seen_repeat = true;
++		fprintf(stderr, "Glidepad ELAN cadence repeat matched\n");
++	}
++	if (!n->release)
++		return zero;
++
++	struct normalized_coords step = n->carry;
++	n->carry = zero;
++	n->release = false;
++	return step;
++}
++
+ static void
+ tp_interface_process(struct evdev_dispatch *dispatch,
+ 		     struct evdev_device *device,
+ 		     struct evdev_frame *frame,
+@@ -1924,8 +2211,28 @@
+ 	} else {
+ 		evdev_log_bug_libinput(device, "Terminating event is not a SYN_REPORT");
+ 	}
+ 
++	struct tp_dispatch *tp = tp_dispatch(dispatch);
++	if (tp->noise.cadence && nevents == 2 &&
++	    evdev_usage_eq(events[0].usage, EVDEV_MSC_TIMESTAMP) &&
++	    evdev_usage_eq(ev_syn->usage, EVDEV_SYN_REPORT)) {
++		/* Do not push duplicate points into motion, tap or gesture history. */
++		if (tp->suspend_reason || tp->elan.fd < 0)
++			return;
++		glidepad_elan_read(tp);
++		struct normalized_coords step = glidepad_noise_repeat(tp, time);
++		if (!normalized_is_zero(step)) {
++			const struct device_float_coords raw = { 0 };
++			pointer_notify_motion(&device->base, time, &step, &raw);
++			if (!tp->noise.seen_step) {
++				tp->noise.seen_step = true;
++				fprintf(stderr, "Glidepad ELAN cadence intermediate step\n");
++			}
++		}
++		return;
++	}
++
+ 	for (size_t i = 0; i < nevents; i++) {
+ 		tp_interface_process_event(dispatch, device, &events[i], time);
+ 	}
+ }
+@@ -1980,8 +2287,10 @@
+ tp_interface_destroy(struct evdev_dispatch *dispatch)
+ {
+ 	struct tp_dispatch *tp = tp_dispatch(dispatch);
+ 
++	glidepad_elan_close(tp);
++	free(tp->elan.path);
+ 	libinput_timer_destroy(&tp->arbitration.arbitration_timer);
+ 	libinput_timer_destroy(&tp->palm.trackpoint_timer);
+ 	libinput_timer_destroy(&tp->dwt.keyboard_timer);
+ 	libinput_timer_destroy(&tp->tap.timer);
+@@ -2042,8 +2351,9 @@
+ 	if (tp->suspend_reason != 0)
+ 		goto out;
+ 
+ 	tp_clear_state(tp);
++	glidepad_elan_close(tp);
+ 
+ 	/* On devices with top softwarebuttons we don't actually suspend the
+ 	 * device, to keep the "trackpoint" buttons working. tp_post_events()
+ 	 * will only send events for the trackpoint while suspended.
+@@ -2065,8 +2375,9 @@
+ {
+ 	struct tp_dispatch *tp = tp_dispatch(dispatch);
+ 
+ 	tp_clear_state(tp);
++	glidepad_elan_close(tp);
+ }
+ 
+ static inline void
+ tp_sync_touch(struct tp_dispatch *tp,
+@@ -3762,11 +4073,15 @@
+ 	const char *taps = getenv("GLIDEPAD_TAPS");
+ 	const char *clickpad = getenv("GLIDEPAD_CLICKPAD");
+ 	tp->glidepad_gestures = !gestures || !streq(gestures, "0");
+ 	tp->glidepad_clickpad = clickpad ? streq(clickpad, "1") : tp->glidepad_gestures;
++	const char *elan_filter = getenv("GLIDEPAD_ELAN_FILTER");
+ 	tp->glidepad_mac_gestures = gestures && streq(gestures, "mac");
+ 	tp->glidepad_mac_taps = taps && streq(taps, "mac");
+ 	tp->glidepad_pointer = !pointer || streq(pointer, "1");
++	tp->noise.cadence = tp->glidepad_pointer && elan_filter && streq(elan_filter, "noise-v2");
++	tp->noise.enabled = tp->noise.cadence ||
++			    (tp->glidepad_pointer && elan_filter && streq(elan_filter, "noise"));
+ 	tp->glidepad_early_motion = tp->glidepad_pointer || streq(pointer, "early");
+ 	tp->glidepad_mac_steps = pointer && streq(pointer, "mac-steps");
+ 	tp->glidepad_mac_fast = pointer && streq(pointer, "mac-fast");
+ 	tp->glidepad_mac_contact = tp->glidepad_mac_fast ||
+@@ -3798,8 +4113,16 @@
+ 		 (unsigned int)evdev_device_get_id_product(device));
+ 	bool selected = selector && streq(selector, id);
+ 	tp->glidepad = selected && (!tuning || streq(tuning, "1"));
+ 	tp_glidepad_pointer_init(tp, pointer);
++	const char *guard = getenv("GLIDEPAD_JUMP_RETURN");
++	tp->glidepad_jump_return = tp->glidepad && streq(id, "04f3:309f") &&
++				    guard && streq(guard, "1");
++	tp->elan.fd = -1;
++	const char *hidraw = getenv("GLIDEPAD_ELAN_HIDRAW");
++	tp->noise.enabled = tp->noise.enabled && streq(id, "04f3:309f") && hidraw && *hidraw;
++	if (tp->noise.enabled)
++		tp->elan.path = strdup(hidraw);
+ 	tp->trace.enabled = selected && trace && streq(trace, "1");
+ 	if (tp->trace.enabled)
+ 		fprintf(stderr, "pad-trace enabled glidepad tuning=%d\n", tp->glidepad);
+ 	tp->base.dispatch_type = DISPATCH_TOUCHPAD;
+@@ -3842,8 +4165,20 @@
+ 	tp_init_sendevents(tp, device);
+ 	tp_init_scroll(tp, device);
+ 	tp_init_gesture(tp);
+ 	tp_init_thumb(tp);
++	if (tp->elan.path)
++		glidepad_elan_read(tp);
++
++	/* evdev normally masks MSC_TIMESTAMP. A repeat may be just that
++	 * timestamp plus SYN_REPORT. Enable it locally on the verified pad. */
++	if (tp->noise.cadence) {
++		tp->noise.cadence = tp->noise.enabled && tp->elan.fd >= 0 &&
++			!libevdev_has_event_code(device->evdev, EV_MSC, MSC_TIMESTAMP) &&
++			libevdev_enable_event_code(device->evdev, EV_MSC, MSC_TIMESTAMP, NULL) == 0;
++		fprintf(stderr, "Glidepad ELAN cadence %s\n",
++			tp->noise.cadence ? "enabled" : "unavailable, fallback");
++	}
+ 
+ 	/* Lenovo X1 Gen6 buffers the events in a weird way, making jump
+ 	 * detection impossible. See
+ 	 * https://gitlab.freedesktop.org/libinput/libinput/-/issues/506
+--- a/src/evdev-mt-touchpad.h
++++ b/src/evdev-mt-touchpad.h
+@@ -223,8 +223,10 @@
+ 	} history;
+ 
+ 	struct {
+ 		double last_delta_mm;
++		bool check_return;
++		struct device_coords before_jump;
+ 	} jumps;
+ 
+ 	struct {
+ 		struct device_coords center;
+@@ -300,8 +302,27 @@
+ 	bool both_up, preferred_swipe;
+ 	bool pinch2, scroll_to_pinch, vertical_zoom;
+ 	double vertical_mm, spread_mm;
+ 	char steps[512];
++};
++
++struct glidepad_elan_report {
++	int x, y;
++	uint16_t scan;
++	uint8_t id;
++	bool valid, power_noise;
++};
++
++struct glidepad_noise {
++	bool enabled, seen_clean, seen_noise, seen_effect;
++	bool cadence, repeated, release, seen_repeat, seen_step;
++	int x, y;
++	struct normalized_coords previous;
++	struct tp_touch *touch;
++	uint8_t id;
++	uint16_t scan;
++	uint64_t time;
++	struct normalized_coords carry;
+ };
+ 
+ struct glidepad_contact {
+ 	struct tp_touch *touch;
+@@ -601,10 +622,18 @@
+ 
+ 	bool glidepad, glidepad_gestures, glidepad_clickpad;
+ 	bool glidepad_mac_gestures, glidepad_mac_taps;
+ 	bool glidepad_pointer;
++	bool glidepad_jump_return, glidepad_return_reported;
+ 	bool glidepad_mac_steps, glidepad_mac_contact, glidepad_mac_fast;
+ 	struct glidepad_contact contact;
++	struct glidepad_noise noise;
++	struct {
++		char *path;
++		int fd;
++		bool attempted;
++		struct glidepad_elan_report sample;
++	} elan;
+ 	double glidepad_mac_scale; /* logical pixels per Mac point, zero if off */
+ 	bool glidepad_early_motion;
+ 	struct tp_trace trace;
+ };

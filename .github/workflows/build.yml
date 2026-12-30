@@ -17,10 +17,18 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - name: Test device diagnostics without hardware
+        run: python3 -IBS -m unittest discover -s tests
       - name: Test and build the patched library
         run: |
           set -euo pipefail
           out=$(nix build --no-write-lock-file --no-link --print-out-paths -L .#default)
+          elan=$(nix build --no-write-lock-file --no-link --print-out-paths -L .#elan-309f)
+          if grep -aFq GLIDEPAD_ELAN_HIDRAW "$out/lib/libinput.so.10"; then
+            echo 'Unexpected ELAN reader in the generic build' >&2
+            exit 1
+          fi
+          grep -aFq GLIDEPAD_ELAN_HIDRAW "$elan/lib/libinput.so.10"
           version=$(nix eval --raw .#default.version)
           asset=glidepad-libinput-$version-x86_64-linux.so
           test "$(basename "$out" | cut -c34-)" = "libinput-$version"

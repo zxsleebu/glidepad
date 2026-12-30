@@ -1,0 +1,16 @@
+[Unit]
+Description=Glidepad ELAN diagnostics (aggregate counters only)
+
+[Service]
+Type=simple
+ExecStart=/run/current-system/sw/bin/python3 -IBS %h/.local/share/glidepad-lag/lag.py record
+NoNewPrivileges=true
+UMask=0077
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=5s
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+
+[Install]
+WantedBy=default.target

@@ -8,7 +8,7 @@
 +
 +	/* Count fingers for clicks so contacts in the bottom strip can
 +	 * participate in gestures. A compositor may override the default. */
-+	if (tp->glidepad && tp->has_mt)
++	if (tp->glidepad_clickpad && tp->has_mt)
 +		return LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER;
  
  	if (evdev_device_has_model_quirk(device, QUIRK_MODEL_APPLE_TOUCHPAD))
@@ -199,7 +199,7 @@
  						       : DEFAULT_GESTURE_HOLD_TIMEOUT;
 +		/* Clients can stop momentum on two-finger contact. This does
 +		 * not start a scroll or shorten the tap timeout. */
-+		if (tp->glidepad && tp->gesture.finger_count == 2)
++		if (tp->glidepad_gestures && tp->gesture.finger_count == 2)
 +			timeout = TUNED_SCROLL_STOP_TIMEOUT;
  
  		libinput_timer_set(&tp->gesture.hold_timer, usec_add(time, timeout));
@@ -210,13 +210,13 @@
  	case GESTURE_EVENT_END:
  	case GESTURE_EVENT_CANCEL:
  		libinput_timer_cancel(&tp->gesture.hold_timer);
-+		if (tp->glidepad)
++		if (tp->glidepad_gestures)
 +			tp->gesture.state = GESTURE_STATE_NONE;
  		break;
  	case GESTURE_EVENT_FINGER_SWITCH_TIMEOUT:
  		break;
  	case GESTURE_EVENT_HOLD_AND_MOTION_START:
-@@ -1360,8 +1515,105 @@
+@@ -1360,8 +1515,181 @@
  
  	tp_gesture_handle_event(tp, GESTURE_EVENT_3FG_DRAG_OR_SWIPE_TIMEOUT, now);
  }
@@ -318,24 +318,100 @@
 +	tp_gesture_handle_event(tp, GESTURE_EVENT_SWIPE_START, time);
 +}
 +
++/* MultitouchHID's ordinary two-finger case, before a gesture locks.
++ * We have no equivalent for Apple's positive thumb identification. */
++static void
++glidepad_pair_weights(const struct glidepad_pair *p,
++		      float distance_mm,
++		      float *scale,
++		      float *rotation)
++{
++	float weight = 0.45f + fminf(1.0f, fmaxf(0.0f, (distance_mm - 35.0f) / 20.0f));
++	*rotation = *scale = weight;
++
++	/* The fingers tend to converge when pulling towards the palm. */
++	if (p->spread < 0 && p->y > 0) {
++		float ratio = (fabsf(p->x) + fabsf(p->turn)) / (p->y - p->spread);
++		if (ratio < 1)
++			*scale /= 2.0f - ratio * ratio;
++	}
++}
++
++/* EMA of the magnitude is separate from the signed components, so a
++ * reversal of the scroll does not cancel its evidence. Units are mm/s.
++ * Return true only if translation dominates both zoom and rotation. */
++static bool
++glidepad_pair_translate(struct glidepad_pair *p,
++			double dt,
++			float distance_mm,
++			float x,
++			float y,
++			float spread,
++			float turn)
++{
++	float scale, rotation;
++	float alpha = 1.0 - exp(-dt / 0.030f);
++	double decay = 1.0 - alpha;
++
++	p->x = decay * p->x + alpha * x;
++	p->y = decay * p->y + alpha * y;
++	p->spread = decay * p->spread + alpha * spread;
++	p->turn = decay * p->turn + alpha * turn;
++	p->speed = decay * p->speed + alpha * hypotf(x, y);
++	glidepad_pair_weights(p, distance_mm, &scale, &rotation);
++	return p->speed > fmaxf(scale * fabsf(p->spread), rotation * fabsf(p->turn));
++}
++
++/* Approximate the two filtered velocities from successive samples of the
++ * same two slots. Work in physical coordinates even on anisotropic pads. */
++static bool
++tp_gesture_pair_translate(struct tp_dispatch *tp, usec_t time)
++{
++	struct tp_touch *a = tp->gesture.touches[0], *b = tp->gesture.touches[1];
++	struct phys_coords sep = tp_phys_delta(tp, device_delta(b->point, a->point));
++	double mm = hypot(sep.x, sep.y);
++	struct phys_coords da = tp_phys_delta(tp, device_delta(a->point, tp->gesture.pair_a));
++	struct phys_coords db = tp_phys_delta(tp, device_delta(b->point, tp->gesture.pair_b));
++	double dt = ((double)usec_as_uint64_t(time) -
++		     (double)usec_as_uint64_t(tp->gesture.pair_time)) * 1e-6;
++
++	tp->gesture.pair_a = a->point;
++	tp->gesture.pair_b = b->point;
++	tp->gesture.pair_time = time;
++	if (dt <= 0.0 || mm == 0.0) {
++		tp->gesture.pair = (struct glidepad_pair){0};
++		return false;
++	}
++
++	double vx = (db.x - da.x) / dt;
++	double vy = (db.y - da.y) / dt;
++	return glidepad_pair_translate(&tp->gesture.pair,
++				       dt,
++				       mm,
++				       (da.x + db.x) / (2 * dt),
++				       (da.y + db.y) / (2 * dt),
++				       (vx * sep.x + vy * sep.y) / mm,
++				       (vx * sep.y - vy * sep.x) / mm);
++}
++
  static void
  tp_gesture_detect_motion_gestures(struct tp_dispatch *tp, usec_t time)
  {
  	struct tp_touch *first = tp->gesture.touches[0],
-@@ -1372,8 +1624,12 @@
+@@ -1372,8 +1700,12 @@
  	double first_mm, second_mm; /* movement since gesture start in mm */
  	double min_move = 1.5; /* min movement threshold in mm - count this touch */
  	double max_move = 4.0; /* max movement threshold in mm - ignore other touch */
  	bool is_hold_and_motion;
-+	bool tuned_2fg = tp->glidepad && tp->gesture.enabled &&
++	bool tuned_2fg = tp->glidepad_gestures && tp->gesture.enabled &&
 +			 tp->gesture.finger_count == 2;
-+	bool tuned_3fg = tp->glidepad && tp->gesture.enabled &&
++	bool tuned_3fg = tp->glidepad_gestures && tp->gesture.enabled &&
 +			 tp->gesture.finger_count == 3;
  
  	first_moved = tp_gesture_mm_moved(tp, first);
  	first_mm = hypot(first_moved.x, first_moved.y);
  
-@@ -1410,8 +1666,14 @@
+@@ -1410,8 +1742,14 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_SWIPE_START, time);
  		return;
  	}
@@ -350,7 +426,14 @@
  	max_move += 2.0 * (tp->gesture.finger_count - 2);
  	min_move += 0.5 * (tp->gesture.finger_count - 2);
  
-@@ -1425,11 +1687,47 @@
+@@ -1421,15 +1759,59 @@
+ 	delta.x = abs(first->point.x - second->point.x);
+ 	delta.y = abs(first->point.y - second->point.y);
+ 	distance_mm = evdev_device_unit_delta_to_mm(tp->device, &delta);
+ 
++	bool translate = tuned_2fg && tp->glidepad_mac_gestures &&
++			 tp->num_slots >= 2 && tp_gesture_pair_translate(tp, time);
++
  	/* If both touches moved less than a mm, we cannot decide yet */
  	if (first_mm < 1 && second_mm < 1)
  		return;
@@ -374,7 +457,12 @@
 +				return;
 +			}
 +			if (spread >= TUNED_PINCH_SPREAD) {
-+				tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
++				/* Use translation only to resolve ambiguous fanning.
++				 * Preserve perpendicular and opposing pinches. */
++				if (translate && cosine > 0.0)
++					tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
++				else
++					tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
 +				return;
 +			}
 +
@@ -399,7 +487,7 @@
  		     usec_add(tp->gesture.initial_time,
  			      DEFAULT_GESTURE_SWIPE_TIMEOUT)) > 0) {
  		if (tp->gesture.finger_count == 2)
-@@ -1496,9 +1794,9 @@
+@@ -1496,9 +1878,9 @@
  
  		/* If more than 2 fingers are involved, and the thumb moves
  		 * while the fingers stay still, assume a pinch if eligible.
@@ -410,7 +498,7 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_PINCH_START, time);
  			return;
  		}
-@@ -1519,10 +1817,27 @@
+@@ -1519,10 +1901,27 @@
  
  	/* If we can't accurately detect pinches, or if the touches are moving
  	 * the same way, this is a scroll or swipe.
@@ -440,7 +528,7 @@
  			tp_gesture_handle_event(tp, GESTURE_EVENT_SCROLL_START, time);
  			return;
  		}
-@@ -1570,8 +1885,41 @@
+@@ -1570,8 +1969,41 @@
  
  	return true;
  }
@@ -459,7 +547,7 @@
 +			      DEFAULT_GESTURE_PINCH_TIMEOUT)) >= 0)
 +		return false;
 +
-+	if (!tp->glidepad || !tp->gesture.enabled)
++	if (!tp->glidepad_gestures || !tp->gesture.enabled)
 +		return tp_gesture_is_pinch(tp);
 +
 +	if (tp->gesture.scroll_locked)
@@ -482,7 +570,7 @@
  tp_gesture_handle_state_none(struct tp_dispatch *tp, usec_t time)
  {
  	struct tp_touch *first, *second;
-@@ -1579,8 +1927,9 @@
+@@ -1579,8 +2011,9 @@
  	unsigned int ntouches;
  	unsigned int i;
  
@@ -492,13 +580,13 @@
  	first = touches[0];
  	second = touches[1];
  
-@@ -1630,8 +1979,14 @@
+@@ -1630,13 +2063,25 @@
  		if (first == second)
  			return;
  	}
  
 +	/* The tuned three-finger detection looks at every touch */
-+	if (tp->glidepad) {
++	if (tp->glidepad_gestures) {
 +		for (i = 0; i < ntouches; i++)
 +			touches[i]->gesture.initial = touches[i]->point;
 +	}
@@ -507,7 +595,18 @@
  	first->gesture.initial = first->point;
  	second->gesture.initial = second->point;
  	tp->gesture.touches[0] = first;
-@@ -1678,15 +2033,9 @@
+ 	tp->gesture.touches[1] = second;
++	if (tp->glidepad_mac_gestures) {
++		tp->gesture.pair = (struct glidepad_pair){0};
++		tp->gesture.pair_time = time;
++		tp->gesture.pair_a = first->point;
++		tp->gesture.pair_b = second->point;
++	}
+ 
+ 	tp_gesture_handle_event(tp, GESTURE_EVENT_FINGER_DETECTED, time);
+ }
+ 
+@@ -1678,15 +2123,9 @@
  
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
@@ -524,12 +623,12 @@
  		return;
  	}
  
-@@ -1699,8 +2048,18 @@
+@@ -1699,8 +2138,18 @@
  		return;
  
  	tp_gesture_init_scroll(tp);
  	tp->gesture.state = GESTURE_STATE_SCROLL;
-+	if (tp->glidepad && tp->gesture.enabled) {
++	if (tp->glidepad_gestures && tp->gesture.enabled) {
 +		/* Commit on the first nonzero frame. Never deliver both scroll
 +		 * and zoom events for the same continuous movement. */
 +		tp->gesture.scroll_locked = true;
@@ -543,7 +642,7 @@
  
  static void
  tp_gesture_handle_state_scroll(struct tp_dispatch *tp, usec_t time)
-@@ -1710,15 +2069,9 @@
+@@ -1710,15 +2159,9 @@
  
  	if (tp->scroll.method != LIBINPUT_CONFIG_SCROLL_2FG)
  		return;
@@ -560,7 +659,97 @@
  		return;
  	}
  
-@@ -1813,8 +2166,23 @@
+@@ -1736,15 +2179,77 @@
+ 			  LIBINPUT_POINTER_AXIS_SOURCE_FINGER,
+ 			  &delta);
+ }
+ 
++/* MultitouchHID's stable-contact velocity update. The previous vector
++ * has an 8 ms half-life. Subtract a 1 mm/s dead zone. */
++static float
++glidepad_swipe_weight(struct phys_coords *velocity, float x, float y, double dt)
++{
++	float speed = hypotf(x, y);
++	float gain = speed >= 1.0f ? (speed - 1.0f) / speed : 0.0f;
++	float decay = exp2(-dt / 0.008f);
++
++	if (dt > 0.025)
++		*velocity = (struct phys_coords){0};
++	velocity->x = (float)velocity->x * decay + (1 - decay) * (x * gain);
++	velocity->y = (float)velocity->y * decay + (1 - decay) * (y * gain);
++	return 0.5f + hypotf(velocity->x, velocity->y);
++}
++
++/* Leave gesture recognition, drag and the finger-lift fallback alone.
++ * Estimate velocity in mm/s from libinput samples, then weight the
++ * original device deltas so they go through the normal filter once. */
++static struct device_float_coords
++tp_gesture_swipe_delta(struct tp_dispatch *tp, usec_t time)
++{
++	if (!tp->glidepad_gestures || !tp->glidepad_mac_gestures ||
++	    tp->gesture.finger_count != 3 || tp->drag_3fg.nfingers == 3 ||
++	    tp->num_slots < 3)
++		return tp_get_average_touches_delta(tp);
++
++	struct device_float_coords sum = {0};
++	struct tp_touch *t;
++	double weight_sum = 0;
++	double dt = ((double)usec_as_uint64_t(time) -
++		     (double)usec_as_uint64_t(tp->gesture.swipe_time)) * 1e-6;
++	tp->gesture.swipe_time = time;
++	if (tp->gesture.state == GESTURE_STATE_SWIPE_START ||
++	    tp->gesture.finger_count_pending || dt <= 0.0) {
++		tp_for_each_touch(tp, t)
++			t->gesture.swipe_velocity = (struct phys_coords){0};
++		return tp_get_average_touches_delta(tp);
++	}
++
++	tp_for_each_touch(tp, t) {
++		if (!tp_touch_active_for_gesture(tp, t))
++			continue;
++
++		if (t->state == TOUCH_BEGIN)
++			t->gesture.swipe_velocity = (struct phys_coords){0};
++		struct device_coords d = t->dirty ? tp_get_delta(t) : (struct device_coords){0};
++		struct device_float_coords raw = { d.x, d.y };
++		struct phys_coords mm = tp_phys_delta(tp, raw);
++		double w = glidepad_swipe_weight(&t->gesture.swipe_velocity,
++						 mm.x / dt, mm.y / dt, dt);
++		weight_sum += w;
++		sum.x += w * d.x;
++		sum.y += w * d.y;
++	}
++	if (weight_sum > 0) {
++		sum.x /= weight_sum;
++		sum.y /= weight_sum;
++	}
++	return sum;
++}
++
+ static void
+ tp_gesture_handle_state_swipe_start(struct tp_dispatch *tp, usec_t time)
+ {
+ 	struct device_float_coords raw;
+ 	struct normalized_coords delta;
+ 
+-	raw = tp_get_average_touches_delta(tp);
++	raw = tp_gesture_swipe_delta(tp, time);
+ 	delta = tp_filter_motion(tp, &raw, time);
+ 
+ 	if (!normalized_is_zero(delta) || !device_float_is_zero(raw)) {
+ 		const struct normalized_coords zero = { 0.0, 0.0 };
+@@ -1763,9 +2268,9 @@
+ {
+ 	struct device_float_coords raw;
+ 	struct normalized_coords delta, unaccel;
+ 
+-	raw = tp_get_average_touches_delta(tp);
++	raw = tp_gesture_swipe_delta(tp, time);
+ 	delta = tp_filter_motion(tp, &raw, time);
+ 
+ 	if (!normalized_is_zero(delta) || !device_float_is_zero(raw)) {
+ 		unaccel = tp_filter_motion_unaccelerated(tp, &raw, time);
+@@ -1813,8 +2318,23 @@
  			     &zero,
  			     &zero,
  			     1.0,
@@ -568,7 +757,7 @@
 +
 +	/* BEGIN is neutral. Forward this frame's actual scale and motion
 +	 * before advancing the baseline, even for a very short pinch. */
-+	if (tp->glidepad && tp->gesture.finger_count == 2) {
++	if (tp->glidepad_gestures && tp->gesture.finger_count == 2) {
 +		struct normalized_coords unaccel =
 +			tp_filter_motion_unaccelerated(tp, &fdelta, time);
 +		gesture_notify_pinch(&tp->device->base,
@@ -584,7 +773,7 @@
  	tp->gesture.prev_scale = scale;
  	tp->gesture.state = GESTURE_STATE_PINCH;
  }
-@@ -2060,9 +2428,20 @@
+@@ -2060,9 +2580,20 @@
  		tp->gesture.finger_count_pending = 0;
  	}
  
@@ -593,7 +782,7 @@
 +	if (tp->gesture.finger_count_pending) {
 +		/* On tuned touchpads a swipe follows the remaining fingers, so
 +		 * that a brief contact dropout doesn't make it stutter. */
-+		if (tp->glidepad && !ignore_motion &&
++		if (tp->glidepad_gestures && !ignore_motion &&
 +		    tp->gesture.state == GESTURE_STATE_SWIPE &&
 +		    tp->gesture.finger_count_pending < tp->gesture.finger_count)
 +			tp_gesture_handle_state_swipe(tp, time);
@@ -606,13 +795,13 @@
  
  	/* When pinching, the thumb tends to move slower than the finger,
  	 * so we may suppress it too early. Give it some time to move.
-@@ -2173,9 +2552,19 @@
+@@ -2173,9 +2704,19 @@
  
  	if (!tp->gesture.finger_count_pending)
  		return;
  
 -	tp_gesture_handle_event(tp, GESTURE_EVENT_FINGER_SWITCH_TIMEOUT, now);
-+	if (tp->glidepad && tp->gesture.finger_count > 2 &&
++	if (tp->glidepad_gestures && tp->gesture.finger_count > 2 &&
 +	    tp->gesture.finger_count_pending < tp->gesture.finger_count &&
 +	    (tp->gesture.state == GESTURE_STATE_SWIPE ||
 +	     tp->gesture.state == GESTURE_STATE_PINCH)) {
@@ -627,7 +816,7 @@
  	tp->gesture.finger_count_pending = 0;
  }
  
-@@ -2205,27 +2594,92 @@
+@@ -2205,27 +2746,98 @@
  
  	abort();
  }
@@ -635,7 +824,7 @@
 +/* A finger that lost contact briefly comes back as a new touch, possibly in
 + * another slot. Continue the two-finger gesture with the current touches. */
 +static void
-+tp_gesture_refresh_pair(struct tp_dispatch *tp)
++tp_gesture_refresh_pair(struct tp_dispatch *tp, usec_t time)
 +{
 +	struct tp_touch *first = tp->gesture.touches[0],
 +			*second = tp->gesture.touches[1];
@@ -660,6 +849,12 @@
 +
 +	tp->gesture.touches[0] = touches[0];
 +	tp->gesture.touches[1] = touches[1];
++	if (tp->glidepad_mac_gestures) {
++		tp->gesture.pair = (struct glidepad_pair){0};
++		tp->gesture.pair_time = time;
++		tp->gesture.pair_a = touches[0]->point;
++		tp->gesture.pair_b = touches[1]->point;
++	}
 +
 +	if (tp->gesture.state == GESTURE_STATE_SCROLL) {
 +		tp->gesture.scroll_locked = true;
@@ -682,7 +877,7 @@
  
  	tp_for_each_touch(tp, t) {
 +		/* Don't measure a returning finger from its old position */
-+		if (tp->glidepad && t->state == TOUCH_BEGIN)
++		if (tp->glidepad_gestures && t->state == TOUCH_BEGIN)
 +			t->gesture.initial = t->point;
  		if (tp_touch_active_for_gesture(tp, t))
  			active_touches++;
@@ -699,7 +894,7 @@
  			tp->gesture.finger_count = 0;
  			tp->gesture.finger_count_pending = 0;
 -			/* Immediately switch to new mode to avoid initial latency */
-+		} else if (tp->glidepad && active_touches <= 4 &&
++		} else if (tp->glidepad_gestures && active_touches <= 4 &&
 +			   active_touches <= tp->num_slots &&
 +			   active_touches > tp->gesture.finger_count &&
 +			   (tp->gesture.state == GESTURE_STATE_HOLD ||
@@ -712,7 +907,7 @@
  		} else if (!tp_gesture_debounce_finger_changes(tp)) {
 +			/* The finger count changed before the first event went
 +			 * out. Decide again with the current fingers. */
-+			if (tp->glidepad &&
++			if (tp->glidepad_gestures &&
 +			    (tp->gesture.state == GESTURE_STATE_PINCH_START ||
 +			     tp->gesture.state == GESTURE_STATE_SCROLL_START ||
 +			     tp->gesture.state == GESTURE_STATE_SWIPE_START))
@@ -721,7 +916,7 @@
  			tp->gesture.finger_count_pending = 0;
  			/* If in UNKNOWN or POINTER_MOTION state, go back to
  			 * NONE to re-evaluate leftmost and rightmost touches
-@@ -2236,14 +2690,24 @@
+@@ -2236,14 +2848,24 @@
  			}
  			/* Else debounce finger changes */
  		} else if (active_touches != tp->gesture.finger_count_pending) {
@@ -731,7 +926,7 @@
 -				usec_add(time, DEFAULT_GESTURE_SWITCH_TIMEOUT));
 +			/* A late second/third finger should not stall motion for
 +			 * 100 ms. Keep the original debounce on finger lift. */
-+			bool adding = tp->glidepad &&
++			bool adding = tp->glidepad_gestures &&
 +				      active_touches > tp->gesture.finger_count &&
 +				      active_touches <= 3 &&
 +				      (tp->gesture.state == GESTURE_STATE_SCROLL ||
@@ -743,15 +938,56 @@
  		}
  	} else {
  		tp->gesture.finger_count_pending = 0;
-+		if (tp->glidepad)
-+			tp_gesture_refresh_pair(tp);
++		if (tp->glidepad_gestures)
++			tp_gesture_refresh_pair(tp, time);
  	}
  }
  
  static bool
 --- a/src/evdev-mt-touchpad-tap.c
 +++ b/src/evdev-mt-touchpad-tap.c
-@@ -1196,9 +1196,28 @@
+@@ -232,8 +232,17 @@
+ 		tp->tap.saved_press_time = time;
+ 		tp_tap_set_timer(tp, time);
+ 		break;
+ 	case TAP_EVENT_RELEASE:
++		/* Built-in trackpad short-contact guard. Decide at lift without
++		 * waiting for a timer or deferring regular pointer motion. */
++		if (tp->glidepad_mac_taps &&
++		    usec_cmp(time, usec_add(tp->tap.saved_press_time,
++					    usec_from_millis(20))) <= 0) {
++			tp->tap.state = TAP_STATE_IDLE;
++			tp_tap_clear_timer(tp);
++			break;
++		}
+ 		tp_tap_notify(tp,
+ 			      tp->tap.saved_press_time,
+ 			      1,
+ 			      LIBINPUT_BUTTON_STATE_PRESSED);
+@@ -246,8 +255,22 @@
+ 			tp->tap.state = TAP_STATE_IDLE;
+ 		}
+ 		break;
+ 	case TAP_EVENT_MOTION:
++		/* The Linux tap recognizer has already confirmed travel. Keep
++		 * just this frame and let the stable filter take over next. */
++		if (tp->glidepad_mac_fast && tp->nfingers_down == 1 &&
++		    tp->contact.touch == t && !tp->contact.sliding &&
++		    tp->contact.time == usec_as_uint64_t(time)) {
++			struct device_coords d = tp_get_delta(t);
++			struct device_float_coords raw = { d.x, d.y };
++			struct phys_coords mm = tp_phys_delta(tp, raw);
++
++			tp->contact.lag = (struct device_float_coords){ 0 };
++			tp->contact.motion.x = mm.x * (400.0 / 25.4);
++			tp->contact.motion.y = mm.y * (400.0 / 25.4);
++			tp->contact.sliding = true;
++		}
+ 		tp_tap_move_to_dead(tp, t);
+ 		break;
+ 	case TAP_EVENT_TIMEOUT:
+ 		tp->tap.state = TAP_STATE_HOLD;
+@@ -1196,9 +1219,28 @@
  	 */
  	if (tp->semi_mt && tp->nfingers_down != tp->old_nfingers_down)
  		return false;
@@ -790,7 +1026,7 @@
  
 -	tp->thumb.detect_thumbs = true;
 +	/* A late third finger can look like a resting thumb. */
-+	tp->thumb.detect_thumbs = !tp->glidepad;
++	tp->thumb.detect_thumbs = !tp->glidepad_clickpad;
  	tp->thumb.use_pressure = false;
  	tp->thumb.pressure_threshold = INT_MAX;
  	tp->thumb.size_threshold = INT_MAX;
@@ -819,7 +1055,18 @@
  				     "touch %d ended and began in in same frame.\n",
  				     t->index);
  		tp->nfingers_down++;
-@@ -1666,8 +1670,10 @@
+@@ -1636,8 +1640,10 @@
+ 
+ 	tp_position_fake_touches(tp);
+ 
+ 	want_motion_reset = tp_need_motion_history_reset(tp);
++	if (tp->glidepad_mac_contact && tp->nfingers_down != 1)
++		tp->contact = (struct glidepad_contact){ 0 };
+ 
+ 	tp_for_each_touch(tp, t) {
+ 		if (t->state == TOUCH_NONE)
+ 			continue;
+@@ -1666,8 +1672,10 @@
  			continue;
  		}
  
@@ -830,7 +1077,19 @@
  				evdev_log_bug_kernel_ratelimit(
  					tp->device,
  					&tp->jump.warning,
-@@ -1826,8 +1832,10 @@
+@@ -1681,8 +1689,11 @@
+ 		tp_palm_detect(tp, t, time);
+ 		tp_detect_wobbling(tp, t, time);
+ 		tp_motion_hysteresis(tp, t);
+ 		tp_motion_history_push(t, time);
++		if (tp->glidepad_mac_contact && tp->nfingers_down == 1 &&
++		    (t->state == TOUCH_BEGIN || t->state == TOUCH_UPDATE))
++			glidepad_mac_sample(tp, t, tp_get_delta(t), time);
+ 
+ 		/* Touch speed handling: if we'are above the threshold,
+ 		 * count each event that we're over the threshold up to 10
+ 		 * events. Count down when we are below the speed.
+@@ -1826,8 +1837,10 @@
  {
  	tp_pre_process_state(tp, time);
  	tp_process_state(tp, time);
@@ -841,7 +1100,43 @@
  
  	tp_clickpad_middlebutton_apply_config(tp->device);
  	tp_apply_rotation(tp->device);
-@@ -3743,8 +3751,24 @@
+@@ -3738,13 +3751,58 @@
+ 		libevdev_disable_event_code(device->evdev, EV_ABS, ABS_PRESSURE);
+ 	}
+ }
+ 
++static void
++tp_glidepad_pointer_init(struct tp_dispatch *tp, const char *pointer)
++{
++	if (!tp->glidepad)
++		return;
++
++	const char *gestures = getenv("GLIDEPAD_GESTURES");
++	const char *taps = getenv("GLIDEPAD_TAPS");
++	const char *clickpad = getenv("GLIDEPAD_CLICKPAD");
++	tp->glidepad_gestures = !gestures || !streq(gestures, "0");
++	tp->glidepad_clickpad = clickpad ? streq(clickpad, "1") : tp->glidepad_gestures;
++	tp->glidepad_mac_gestures = gestures && streq(gestures, "mac");
++	tp->glidepad_mac_taps = taps && streq(taps, "mac");
++	tp->glidepad_pointer = !pointer || streq(pointer, "1");
++	tp->glidepad_early_motion = tp->glidepad_pointer || streq(pointer, "early");
++	tp->glidepad_mac_steps = pointer && streq(pointer, "mac-steps");
++	tp->glidepad_mac_fast = pointer && streq(pointer, "mac-fast");
++	tp->glidepad_mac_contact = tp->glidepad_mac_fast ||
++				   (pointer && streq(pointer, "mac-contact"));
++	if (tp->glidepad_mac_contact || tp->glidepad_mac_steps ||
++	    (pointer && streq(pointer, "mac"))) {
++		const char *ppi = getenv("GLIDEPAD_MAC_PPI");
++		double density;
++
++		tp->glidepad_early_motion = true;
++		tp->glidepad_mac_scale = 1.0;
++		if (ppi && safe_atod(ppi, &density) && density >= 40 && density <= 600)
++			tp->glidepad_mac_scale = density * 301.21 / (25.4 * 1512.0);
++	}
++}
++
+ static int
  tp_init(struct tp_dispatch *tp, struct evdev_device *device)
  {
  	bool use_touch_size = false;
@@ -856,9 +1151,7 @@
 +		 (unsigned int)evdev_device_get_id_product(device));
 +	bool selected = selector && streq(selector, id);
 +	tp->glidepad = selected && (!tuning || streq(tuning, "1"));
-+	tp->glidepad_pointer = tp->glidepad && (!pointer || streq(pointer, "1"));
-+	tp->glidepad_early_motion = tp->glidepad_pointer ||
-+				    (tp->glidepad && pointer && streq(pointer, "early"));
++	tp_glidepad_pointer_init(tp, pointer);
 +	tp->trace.enabled = selected && trace && streq(trace, "1");
 +	if (tp->trace.enabled)
 +		fprintf(stderr, "pad-trace enabled glidepad tuning=%d\n", tp->glidepad);
@@ -868,11 +1161,23 @@
  	list_init(&tp->dwt.paired_keyboard_list);
 --- a/src/evdev-mt-touchpad.h
 +++ b/src/evdev-mt-touchpad.h
-@@ -289,8 +289,20 @@
+@@ -272,8 +272,9 @@
+ 		usec_t time;                /* first timestamp if is_palm == true */
+ 	} palm;
+ 
+ 	struct {
++		struct phys_coords swipe_velocity;
+ 		struct device_coords initial;
+ 	} gesture;
+ 
+ 	struct {
+@@ -287,8 +288,37 @@
+ 	SUSPEND_EXTERNAL_MOUSE = 0x1,
+ 	SUSPEND_SENDEVENTS = 0x2,
  	SUSPEND_LID = 0x4,
  	SUSPEND_TABLET_MODE = 0x8,
- };
- 
++};
++
 +struct tp_trace {
 +	bool enabled;
 +	usec_t start;
@@ -885,38 +1190,61 @@
 +	char steps[512];
 +};
 +
++struct glidepad_contact {
++	struct tp_touch *touch;
++	uint64_t time;
++	bool sliding;
++	struct device_float_coords lag, motion;
++};
++
++void
++glidepad_mac_sample(struct tp_dispatch *tp,
++		    struct tp_touch *t,
++		    struct device_coords d,
++		    usec_t time);
++
++struct glidepad_pair {
++	float x, y, spread, turn, speed;
+ };
+ 
  struct tp_dispatch {
  	struct evdev_dispatch base;
- 	struct evdev_device *device;
- 	unsigned int nfingers_down;     /* number of fingers down */
-@@ -374,8 +386,12 @@
+@@ -374,8 +404,16 @@
  		struct libinput_timer drag_3fg_timer;
  		usec_t drag_3fg_release_time;
  
  		struct libinput_timer drag_3fg_or_swipe_timer;
 +
 +		/* Only used on tuned touchpads */
++		struct glidepad_pair pair;
++		struct device_coords pair_a, pair_b;
++		usec_t swipe_time;
++		usec_t pair_time;
 +		bool scroll_locked;    /* scroll can't become a pinch anymore */
 +		bool multifinger_tail; /* ignore fingers left after a swipe */
  	} gesture;
  
  	struct {
  		bool is_clickpad; /* true for clickpads */
-@@ -559,8 +575,13 @@
+@@ -559,8 +597,17 @@
  		bool must_rotate; /* true if we should rotate when applicable */
  		struct evdev_device *tablet_device;
  		bool tablet_left_handed_state;
  	} left_handed;
 +
-+	bool glidepad;
++	bool glidepad, glidepad_gestures, glidepad_clickpad;
++	bool glidepad_mac_gestures, glidepad_mac_taps;
 +	bool glidepad_pointer;
++	bool glidepad_mac_steps, glidepad_mac_contact, glidepad_mac_fast;
++	struct glidepad_contact contact;
++	double glidepad_mac_scale; /* logical pixels per Mac point, zero if off */
 +	bool glidepad_early_motion;
 +	struct tp_trace trace;
  };
  
  static inline struct tp_dispatch *
  tp_dispatch(struct evdev_dispatch *dispatch)
-@@ -739,8 +760,11 @@
+@@ -739,8 +786,11 @@
  void
  tp_gesture_update_finger_state(struct tp_dispatch *tp, usec_t time);
  
@@ -930,7 +1258,7 @@
  tp_gesture_stop_twofinger_scroll(struct tp_dispatch *tp, usec_t time);
 --- a/src/filter-touchpad.c
 +++ b/src/filter-touchpad.c
-@@ -32,8 +32,9 @@
+@@ -32,15 +32,22 @@
  
  #include "filter-private.h"
  #include "filter.h"
@@ -940,7 +1268,258 @@
  /* Once normalized, touchpads see the same acceleration as mice. that is
   * technically correct but subjectively wrong, we expect a touchpad to be a
   * lot slower than a mouse. Apply a magic factor to slow down all movements
-@@ -186,10 +187,14 @@
+  */
+ #define TP_MAGIC_SLOWDOWN 0.2968 /* unitless factor */
+ 
++struct glidepad_mac_state {
++	bool has_time;
++	uint64_t time;
++	struct device_float_coords remainder, lag;
++};
++
+ struct touchpad_accelerator {
+ 	struct motion_filter base;
+ 
+ 	accel_profile_func_t profile;
+@@ -53,8 +60,9 @@
+ 	double threshold; /* mm/s */
+ 	double accel;     /* unitless factor */
+ 
+ 	int dpi;
++	struct glidepad_mac_state mac;
+ 
+ 	double speed_factor; /* factor based on speed setting */
+ };
+ 
+@@ -89,15 +97,227 @@
+ 
+ 	return accel_factor;
+ }
+ 
++/* MacBookPro18,3 HIDAccelCurves at 400 dpi. All ten rows have zero
++ * quartic gain. Interpolate the 16.16 parameters, not the output.
++ * See docs/mac.md for the profile, units and Linux speed mapping. */
++static double
++glidepad_mac_curve(double x, double index)
++{
++	static const struct {
++		int index, linear, quadratic, cubic, line, root;
++	} rows[] = {
++		{      0, 65536,      0,     0, 484966, 1376256 },
++		{   8192, 64881,  32768,  5243, 478413, 1310720 },
++		{  32768, 64225,  43254,  6554, 471859, 1245184 },
++		{  45056, 62915,  54395,  7864, 465306, 1179648 },
++		{  57344, 61604,  65536,  9830, 458752, 1114112 },
++		{  65536, 60293,  75366, 11796, 458752, 1048576 },
++		{  98304, 58327,  85197, 13763, 458752,  983040 },
++		{ 131072, 56361,  95027, 15729, 458752,  917504 },
++		{ 163840, 54395, 108790, 18350, 458752,  851968 },
++		{ 196608, 65536, 123208, 23593, 458752,  786432 },
++	};
++	const double fixed = 65536.0;
++	double key = index * fixed;
++	size_t i = 1;
++	while (i + 1 < ARRAY_LENGTH(rows) && rows[i].index < key)
++		i++;
++	double t = (key - rows[i - 1].index) / (rows[i].index - rows[i - 1].index);
++#define PARAM(field) ((rows[i - 1].field * (1 - t) + rows[i].field * t) / fixed)
++	double a = PARAM(linear), b = PARAM(quadratic), c = PARAM(cubic);
++	double line = PARAM(line), root = PARAM(root);
++#undef PARAM
++	b *= b;
++	c = c * c * c;
++	double u = fmin(x, line);
++	double y = u * (a + u * (b + u * c));
++	if (x <= line)
++		return y;
++
++	/* Match both value and slope at the two joins. */
++	double slope = a + line * (2 * b + 3 * c * line);
++	y += slope * (fmin(x, root) - line);
++	return x <= root ? y : sqrt(y * (y + 2 * slope * (x - root)));
++}
++
++/* Input in 400 dpi counts, output in logical Mac points. Quantize only
++ * the speed estimate. Sub-count motion and direction survive intact. */
++static struct normalized_coords
++glidepad_mac_event(double dx, double dy, double dt_us, double index)
++{
++	double rate = 1.0 / fmax(1.0, dt_us * 120.0 / 1000000.0);
++	double v = fmax(1.0 / 65536.0, floor(hypot(dx, dy)) * rate);
++	double gain = glidepad_mac_curve(v * 67.0 / 400.0, index) * (96.0 / 67.0) / v;
++	return (struct normalized_coords){ dx * gain, dy * gain };
++}
++
++/* Independent axis hysteresis in the stable-contact case. Work relative
++ * to the last output so positive and negative strokes are symmetric. */
++static double
++glidepad_mac_axis(double value, double center, double previous, double radius)
++{
++	double offset = value - center;
++	if (fabs(offset) <= radius)
++		return center;
++
++	double direction = copysign(1.0, offset);
++	double next = trunc(value - direction * radius);
++	return next == previous ? previous + direction : next;
++}
++
++/* Time component of landing instability on the built-in trackpad path. */
++static float
++glidepad_mac_debounce(double seconds)
++{
++	float t = seconds;
++	if (t <= 0)
++		return 1;
++	float strong = fmaxf(0, (0.048f - t) / 0.048f);
++	float weak = fmaxf(0, (0.312f - t) / 0.312f);
++	return fmaxf(strong, 0.2 * weak);
++}
++
++static float
++glidepad_mac_pull(float value, float center, float instability)
++{
++	float margin = (0.8f * instability) * (400.0f / 25.4f);
++	if (value - center > margin)
++		return center + margin;
++	if (value - center < -margin)
++		return center - margin;
++	return value;
++}
++
++/* Follow the unstable portion without reporting it or storing it as debt.
++ * Rebase the virtual grid at the pulled center to keep reversals symmetric. */
++static double
++glidepad_mac_contact_axis(double delta, double *lag, float instability)
++{
++	double offset = *lag + delta;
++	if (instability > 0)
++		offset -= glidepad_mac_pull(offset, 0, instability);
++	double out = glidepad_mac_axis(offset, 0, 0, 2.66);
++	*lag = offset - out;
++	return out;
++}
++
++/* Observe each physical update, including frames held for tap detection.
++ * Never modify the samples used by gestures or by flat/custom profiles. */
++void
++glidepad_mac_sample(struct tp_dispatch *tp,
++		    struct tp_touch *t,
++		    struct device_coords d,
++		    usec_t time)
++{
++	struct glidepad_contact *c = &tp->contact;
++	uint64_t now = usec_as_uint64_t(time);
++	uint64_t start = usec_as_uint64_t(t->initial_time);
++	struct device_float_coords raw = { d.x, d.y };
++	struct phys_coords mm = tp_phys_delta(tp, raw);
++	double dx = mm.x * (400.0 / 25.4), dy = mm.y * (400.0 / 25.4);
++
++	if (t->state == TOUCH_BEGIN || t->history.count <= 1 || now < c->time ||
++	    now - c->time > 100000 || c->touch != t)
++		*c = (struct glidepad_contact){ 0 };
++	c->touch = t;
++	c->time = now;
++	uint64_t age = now > start ? now - start : 0;
++	if (tp->hysteresis.enabled) {
++		/* libinput may switch on its own jitter filter mid-stroke. */
++		c->lag = (struct device_float_coords){ 0 };
++		c->motion = (struct device_float_coords){ dx, dy };
++	} else {
++		float timing = c->sliding ? 0 : glidepad_mac_debounce(age * 1e-6);
++		c->motion.x = glidepad_mac_contact_axis(dx, &c->lag.x, timing);
++		c->motion.y = glidepad_mac_contact_axis(dy, &c->lag.y, timing);
++	}
++	if (c->motion.x != 0 || c->motion.y != 0)
++		c->sliding = true;
++}
++
++static double
++glidepad_mac_step(double delta, double *remainder, double *lag, double radius)
++{
++	/* Convert to whole HID counts without dropping sub-count travel. */
++	double total = *remainder + delta;
++	double counts = trunc(total);
++	*remainder = total - counts;
++	double offset = *lag + counts;
++	double out = glidepad_mac_axis(offset, 0, 0, radius);
++	*lag = offset - out;
++	return out;
++}
++
++static struct normalized_coords
++glidepad_mac_motion(struct touchpad_accelerator *accel,
++		    struct tp_dispatch *tp,
++		    const struct device_float_coords *raw,
++		    usec_t time)
++{
++	/* tp_scale_to_xaxis already equalized the axes. Use the actual
++	 * resolution here: device->dpi truncates fractional counts/inch. */
++	double counts = 400.0 / (25.4 * tp->device->abs.absinfo_x->resolution);
++	double speed = accel->base.speed_adjustment;
++	double index = speed <= 0.15 ? (speed + 1) * (0.875 / 1.15)
++				     : 0.875 + (speed - 0.15) * 2.5;
++	struct glidepad_mac_state *state = &accel->mac;
++	uint64_t now = usec_as_uint64_t(time);
++	if (state->has_time && now < state->time)
++		*state = (struct glidepad_mac_state){ 0 };
++
++	/* A fresh landing has no velocity history. A repeated timestamp
++	 * uses one nominal report, as in the HID event calculation. */
++	double dt = state->has_time ? (double)(now - state->time) : INFINITY;
++	double dx = raw->x * counts, dy = raw->y * counts;
++	if (tp->glidepad_mac_contact && tp->contact.time == now && tp->contact.touch) {
++		dx = tp->contact.motion.x;
++		dy = tp->contact.motion.y;
++		if (dx == 0 && dy == 0)
++			return (struct normalized_coords){ 0 };
++	} else if (tp->glidepad_mac_steps) {
++		/* Do not stack dead zones. Keep the first count responsive. */
++		double radius = state->has_time && !tp->hysteresis.enabled ? 2.0 : 0.0;
++		/* libinput can turn hysteresis on mid-stroke after wobble.
++		 * Never release our old margin as motion on the other axis. */
++		if (tp->hysteresis.enabled)
++			state->lag = (struct device_float_coords){ 0 };
++		dx = glidepad_mac_step(dx, &state->remainder.x, &state->lag.x, radius);
++		dy = glidepad_mac_step(dy, &state->remainder.y, &state->lag.y, radius);
++		/* Time only the events that actually move the pointer. */
++		if (dx == 0 && dy == 0)
++			return (struct normalized_coords){ 0 };
++	}
++	state->time = now;
++	state->has_time = true;
++	struct normalized_coords out = glidepad_mac_event(dx, dy, dt, index);
++	out.x *= tp->glidepad_mac_scale;
++	out.y *= tp->glidepad_mac_scale;
++	return out;
++}
++
+ static struct normalized_coords
+ accelerator_filter_touchpad(struct motion_filter *filter,
+ 			    const struct device_float_coords *unaccelerated,
+ 			    void *data,
+ 			    usec_t time)
+ {
+ 	struct touchpad_accelerator *accel = (struct touchpad_accelerator *)filter;
++
++	struct tp_dispatch *tp = data;
++	if (tp && tp->glidepad_mac_scale > 0) {
++		if (tp->nfingers_down == 1 && tp->gesture.finger_count == 1 &&
++		    (tp->gesture.state == GESTURE_STATE_POINTER_MOTION ||
++		     tp->gesture.state == GESTURE_STATE_HOLD_AND_MOTION)) {
++			/* Keep the history a subsequent swipe or pinch would
++			 * see, without applying its acceleration to the cursor. */
++			trackers_feed(&accel->trackers, unaccelerated, time);
++			accel->last_velocity = trackers_velocity(&accel->trackers, time);
++			return glidepad_mac_motion(accel, tp, unaccelerated, time);
++		}
++		accel->mac = (struct glidepad_mac_state){ 0 };
++	}
+ 
+ 	/* Accelerate for device units, normalize afterwards */
+ 	double accel_factor =
+ 		calculate_acceleration_factor(accel, unaccelerated, data, time);
+@@ -186,10 +406,16 @@
  static void
  touchpad_accelerator_restart(struct motion_filter *filter, void *data, usec_t time)
  {
@@ -948,14 +1527,16 @@
 +	const struct tp_dispatch *tp = data;
  
  	trackers_reset(&accel->trackers, time);
++	accel->mac = (struct glidepad_mac_state){ 0 };
 +	/* Do not blend a previous swipe's speed into a new pointer stroke. */
-+	if (tp && tp->glidepad_pointer && tp->nfingers_down == 1)
++	if (tp && (tp->glidepad_pointer || tp->glidepad_mac_scale > 0) &&
++	    tp->nfingers_down == 1)
 +		accel->last_velocity = 0.0;
  }
  
  static void
  touchpad_accelerator_destroy(struct motion_filter *filter)
-@@ -213,8 +218,21 @@
+@@ -213,8 +439,21 @@
  	double factor; /* unitless */
  
  	/* Convert to mm/s because that's something one can understand */
